@@ -111,15 +111,125 @@ jobs:
           username: ${{ secrets.EC2_USER || 'ubuntu' }}
           key: ${{ secrets.EC2_SSH_KEY }}
           script: |
-            echo "🚀 Updating backend on EC2 Kubernetes cluster..."
-            # Ensure taskflow namespace exists
-            kubectl create namespace taskflow --dry-run=client -o yaml | kubectl apply -f -
-            
-            # Pull or apply manifests if available, then rollout new image
+            set -e
+            echo "🚀 Updating backend on EC2 Kubernetes (K3s) cluster..."
             IMAGE_URI="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
+
+            # Ensure namespace exists
+            kubectl create namespace taskflow --dry-run=client -o yaml | kubectl apply -f -
+
+            # Configure image pull secret for GitHub Container Registry
+            kubectl create secret docker-registry ghcr-secret \
+              --docker-server=ghcr.io \
+              --docker-username="${{ github.actor }}" \
+              --docker-password="${{ secrets.GITHUB_TOKEN }}" \
+              --namespace=taskflow \
+              --dry-run=client -o yaml | kubectl apply -f -
+            
+            kubectl patch serviceaccount default -p '{"imagePullSecrets": [{"name": "ghcr-secret"}]}' -n taskflow || true
+
+            # If Deployment does not exist yet, create initial manifests
+            if ! kubectl get deployment taskflow-backend -n taskflow > /dev/null 2>&1; then
+              echo "Creating initial taskflow-backend deployment..."
+              cat << 'EOF' | kubectl apply -f -
+            apiVersion: v1
+            kind: PersistentVolumeClaim
+            metadata:
+              name: taskflow-db-pvc
+              namespace: taskflow
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 1Gi
+            ---
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: taskflow-backend
+              namespace: taskflow
+              labels:
+                app: taskflow
+                tier: backend
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: taskflow
+                  tier: backend
+              template:
+                metadata:
+                  labels:
+                    app: taskflow
+                    tier: backend
+                spec:
+                  imagePullSecrets:
+                    - name: ghcr-secret
+                  containers:
+                    - name: backend
+                      image: placeholder
+                      imagePullPolicy: Always
+                      ports:
+                        - containerPort: 8000
+                          name: http
+                      env:
+                        - name: PYTHONUNBUFFERED
+                          value: "1"
+                        - name: DB_DIR
+                          value: "/app/data"
+                      volumeMounts:
+                        - name: db-storage
+                          mountPath: /app/data
+                      resources:
+                        requests:
+                          cpu: "100m"
+                          memory: "128Mi"
+                        limits:
+                          cpu: "500m"
+                          memory: "256Mi"
+                      livenessProbe:
+                        httpGet:
+                          path: /
+                          port: 8000
+                        initialDelaySeconds: 10
+                        periodSeconds: 15
+                      readinessProbe:
+                        httpGet:
+                          path: /api/tasks
+                          port: 8000
+                        initialDelaySeconds: 5
+                        periodSeconds: 10
+                  volumes:
+                    - name: db-storage
+                      persistentVolumeClaim:
+                        claimName: taskflow-db-pvc
+            ---
+            apiVersion: v1
+            kind: Service
+            metadata:
+              name: taskflow-backend-service
+              namespace: taskflow
+              labels:
+                app: taskflow
+                tier: backend
+            spec:
+              type: NodePort
+              ports:
+                - port: 8000
+                  targetPort: 8000
+                  nodePort: 30800
+                  name: http
+              selector:
+                app: taskflow
+                tier: backend
+            EOF
+            fi
+
             echo "Deploying image: $IMAGE_URI"
-            kubectl set image deployment/taskflow-backend backend=$IMAGE_URI -n taskflow || echo "Deployment not yet created, applying manifests..."
-            kubectl rollout status deployment/taskflow-backend -n taskflow --timeout=120s
+            kubectl set image deployment/taskflow-backend backend=$IMAGE_URI -n taskflow
+            kubectl rollout status deployment/taskflow-backend -n taskflow --timeout=180s
+            echo "✅ Backend successfully deployed and running!"
 
       # -------------------------------------------------------------
       # Deployment Option B: Direct KUBECONFIG
