@@ -20,8 +20,8 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: taskflow-frontend:latest
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/rutikgawali1/kubernetes-deployment/frontend:latest
+          imagePullPolicy: Always
           ports:
             - containerPort: 80
               name: http
