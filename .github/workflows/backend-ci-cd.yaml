@@ -1,0 +1,151 @@
+name: Backend CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'backend/**'
+      - 'k8s/backend-*.yaml'
+      - '.github/workflows/backend-ci-cd.yaml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'backend/**'
+      - 'k8s/backend-*.yaml'
+      - '.github/workflows/backend-ci-cd.yaml'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/backend
+
+jobs:
+  # ==========================================
+  # CI: Test & Validate Python Backend
+  # ==========================================
+  test:
+    name: Backend CI - Tests & Validation
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Unit & Integration Tests (pytest)
+        run: |
+          pytest test_main.py -v
+
+  # ==========================================
+  # CD: Build, Push Docker Image & Deploy to EC2 K8s
+  # ==========================================
+  deploy:
+    name: Backend CD - Build & Deploy to EC2 K8s
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: actions/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata & Tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+
+      - name: Build and Push Backend Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # -------------------------------------------------------------
+      # Deployment Option A: Direct SSH to EC2 (Recommended for EC2)
+      # -------------------------------------------------------------
+      - name: Deploy to K8s on EC2 via SSH
+        if: env.EC2_HOST != '' && env.EC2_SSH_KEY != ''
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          IMAGE_TAG: ${{ steps.meta.outputs.version }}
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            echo "🚀 Updating backend on EC2 Kubernetes cluster..."
+            # Ensure taskflow namespace exists
+            kubectl create namespace taskflow --dry-run=client -o yaml | kubectl apply -f -
+            
+            # Pull or apply manifests if available, then rollout new image
+            IMAGE_URI="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
+            echo "Deploying image: $IMAGE_URI"
+            kubectl set image deployment/taskflow-backend backend=$IMAGE_URI -n taskflow || echo "Deployment not yet created, applying manifests..."
+            kubectl rollout status deployment/taskflow-backend -n taskflow --timeout=120s
+
+      # -------------------------------------------------------------
+      # Deployment Option B: Direct KUBECONFIG
+      # -------------------------------------------------------------
+      - name: Deploy to K8s via Kubeconfig
+        if: env.EC2_HOST == '' && env.KUBECONFIG_DATA != ''
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+          IMAGE_TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p $HOME/.kube
+          echo "$KUBECONFIG_DATA" | base64 -d > $HOME/.kube/config
+          
+          kubectl apply -f k8s/backend-pvc.yaml -n taskflow
+          kubectl apply -f k8s/backend-service.yaml -n taskflow
+          kubectl apply -f k8s/backend-deployment.yaml -n taskflow
+
+          kubectl set image deployment/taskflow-backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG} -n taskflow
+          kubectl rollout status deployment/taskflow-backend -n taskflow --timeout=120s
+
+      - name: Deployment Fallback Notice
+        if: env.EC2_HOST == '' && env.KUBECONFIG_DATA == ''
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+        run: |
+          echo "⚠️ Neither EC2_HOST+EC2_SSH_KEY nor KUBECONFIG secrets are set."
+          echo "✅ Backend Docker image was built and published to ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          echo "👉 Set EC2_HOST, EC2_SSH_KEY, and EC2_USER in GitHub Secrets to auto-deploy to your EC2 cluster."
