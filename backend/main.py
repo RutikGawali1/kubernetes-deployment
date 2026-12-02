@@ -74,6 +74,7 @@ def get_tasks(
     ]
     return tasks
 
+
 @app.post("/api/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 def create_task(task: TaskCreate):
     conn = get_db_connection()
