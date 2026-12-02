@@ -13,7 +13,24 @@ import {
   Server
 } from 'lucide-react';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+const getApiBaseUrl = () => {
+  if (import.meta.env.VITE_API_BASE_URL) {
+    return import.meta.env.VITE_API_BASE_URL;
+  }
+  const { protocol, hostname, port } = window.location;
+  // On Kubernetes NodePort (30080), backend is exposed on NodePort 30800
+  if (port === '30080') {
+    return `${protocol}//${hostname}:30800`;
+  }
+  // On Ingress (port 80/443), use same-origin /api
+  if (!port || port === '80' || port === '443') {
+    return '';
+  }
+  // On Docker Compose (3000) or Vite dev server (5173), backend is on port 8000
+  return `${protocol}//${hostname}:8000`;
+};
+
+const API_BASE_URL = getApiBaseUrl();
 
 export default function App() {
   const [tasks, setTasks] = useState([]);
