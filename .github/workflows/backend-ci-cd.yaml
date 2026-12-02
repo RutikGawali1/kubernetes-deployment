@@ -117,6 +117,18 @@ jobs:
           script: |
             set -e
             echo "🚀 Updating backend on EC2 Kubernetes (K3s) cluster..."
+
+            # Ensure KUBECONFIG is available in non-interactive SSH sessions
+            if [ -f "$HOME/.kube/config" ]; then
+              export KUBECONFIG="$HOME/.kube/config"
+            elif sudo test -r /etc/rancher/k3s/k3s.yaml; then
+              mkdir -p "$HOME/.kube"
+              sudo cp /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
+              sudo chown "$(id -u):$(id -g)" "$HOME/.kube/config"
+              chmod 600 "$HOME/.kube/config"
+              export KUBECONFIG="$HOME/.kube/config"
+            fi
+
             IMAGE_URI="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
             echo "Target Image URI: $IMAGE_URI"
 
